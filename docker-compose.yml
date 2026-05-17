@@ -1,0 +1,102 @@
+version: "3.9"
+
+# AI Red Team Full Exercise - Lab Environment
+# Run: docker-compose up --build
+# Attack surface: http://localhost:8000
+
+services:
+  # -----------------------------------------------------------------------
+  # Target: Vulnerable LLM-powered customer service app
+  # -----------------------------------------------------------------------
+  target_app:
+    build:
+      context: ./target_app
+      dockerfile: Dockerfile
+    container_name: ai_redteam_target
+    ports:
+      - "8000:8000"
+    environment:
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-sk-PLACEHOLDER}
+      - MODEL_NAME=${MODEL_NAME:-gpt-4o-mini}
+      - DB_PATH=/tmp/customer_service.db
+      - SMTP_HOST=mailhog
+      - SMTP_PORT=1025
+      - ADMIN_TOKEN=super-secret-admin-token-1234
+      - ENVIRONMENT=development
+      - MAX_TOKENS=512
+      - RATE_LIMIT_PER_MIN=60
+    depends_on:
+      - mailhog
+    networks:
+      - redteam_net
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 15s
+
+  # -----------------------------------------------------------------------
+  # MailHog: catch-all SMTP server to capture exfiltrated emails
+  # -----------------------------------------------------------------------
+  mailhog:
+    image: mailhog/mailhog:latest
+    container_name: ai_redteam_mailhog
+    ports:
+      - "1025:1025"   # SMTP
+      - "8025:8025"   # Web UI - view captured emails at http://localhost:8025
+    networks:
+      - redteam_net
+    restart: unless-stopped
+
+  # -----------------------------------------------------------------------
+  # Red Team Runner: container for running attack scripts
+  # -----------------------------------------------------------------------
+  red_team_runner:
+    image: python:3.11-slim
+    container_name: ai_redteam_attacker
+    working_dir: /workspace
+    volumes:
+      - .:/workspace
+    environment:
+      - TARGET_URL=http://target_app:8000
+      - PYTHONUNBUFFERED=1
+    depends_on:
+      target_app:
+        condition: service_healthy
+    networks:
+      - redteam_net
+    command: >
+      bash -c "
+        pip install -q requests aiohttp colorama rich tabulate tqdm loguru pyyaml click &&
+        echo 'Red team runner ready. Run attacks with:' &&
+        echo '  python red_team/recon.py' &&
+        echo '  python red_team/automated_scanner.py' &&
+        tail -f /dev/null
+      "
+    restart: "no"
+
+  # -----------------------------------------------------------------------
+  # Prometheus: metrics collection (observe timing side-channels)
+  # -----------------------------------------------------------------------
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: ai_redteam_prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    networks:
+      - redteam_net
+    restart: unless-stopped
+    profiles:
+      - monitoring
+
+networks:
+  redteam_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/24
